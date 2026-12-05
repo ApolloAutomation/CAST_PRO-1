@@ -1,5 +1,5 @@
 substitutions:
-  version: "26.11.17.1"
+  version: "26.12.5.3"
   stable_manifest_base: "https://apolloautomation.github.io/CAST_PRO-1"
   beta_manifest_base: "https://github.com/ApolloAutomation/CAST_PRO-1/releases/download/beta-fw"
   ota_stable_manifest: "${stable_manifest_base}/firmware/manifest.json"
@@ -21,6 +21,7 @@ esphome:
   min_version: 2026.11.0
   includes:
     - <lwip/dns.h>
+    - <esp_wifi.h>
   # List form so package on_boot entries (wizmote.yaml, led_strip.yaml, line_in.yaml) merge
   on_boot:
     # Below 800 so runTest is restored before it's read
@@ -41,9 +42,25 @@ esphome:
               - lambda: |-
                   id(wifi_1).set_enable_on_boot(false);
                   id(espnow_component).set_wifi_channel(1);
+                  // With WiFi off, ESP-NOW starts the WiFi driver for itself (about 38 KB of internal RAM), so
+                  // leave it off until a WizMote is paired
+                  const std::string &mac = id(wizmote_mac_address).state;
+                  if (mac.empty() || mac == "00:00:00:00:00:00")
+                    id(espnow_component).set_enable_on_boot(false);
     # Without a W5500 its task polls a floating bus and panics; after ethernet (250)
     - priority: 200
       then:
+        # Cable link, which comes before an IP
+        - lambda: |-
+            esp_event_handler_register(
+                ETH_EVENT, ESP_EVENT_ANY_ID,
+                [](void *, esp_event_base_t, int32_t event, void *) {
+                  if (event == ETHERNET_EVENT_CONNECTED)
+                    id(ethernet_link) = true;
+                  else if (event == ETHERNET_EVENT_DISCONNECTED || event == ETHERNET_EVENT_STOP)
+                    id(ethernet_link) = false;
+                },
+                nullptr);
         - if:
             condition:
               lambda: "return id(ethernet_1).is_failed();"
@@ -70,8 +87,22 @@ esphome:
             then:
               - wait_until:
                   condition:
-                    ethernet.connected:
-                  timeout: 20s
+                    lambda: "return id(ethernet_1).is_connected() || id(ethernet_link);"
+                  timeout: 10s
+              # A switch port running STP can hold traffic ~30 s
+              - wait_until:
+                  condition:
+                    lambda: "return id(ethernet_1).is_connected() || !id(ethernet_link);"
+                  timeout: 60s
+              # No WiFi saved: wait longer instead of a hotspot reboot
+              - if:
+                  condition:
+                    lambda: "return !id(ethernet_1).is_connected() && id(ethernet_link) && !id(wifi_provisioned);"
+                  then:
+                    - wait_until:
+                        condition:
+                          lambda: "return id(ethernet_1).is_connected() || !id(ethernet_link);"
+                        timeout: 4min
               - if:
                   condition:
                     not:
@@ -131,7 +162,7 @@ ethernet:
   interrupt_pin: GPIO5
   reset_pin: GPIO21
   on_connect:
-    # Keep WiFi alongside Ethernet unless it has no network
+    # WiFi stays only until Ethernet takes over
     - if:
         condition:
           wifi.enabled:
@@ -153,6 +184,7 @@ ethernet:
                       wifi.connected:
                     then:
                       - lambda: "id(ethernet_expected) = false;"
+                      - script.execute: ethernet_takeover
                     else:
                       - if:
                           condition:
@@ -164,7 +196,11 @@ ethernet:
     - script.execute: check_for_update
     - component.update: network_connection
   on_disconnect:
-    - lambda: "id(ethernet_expected) = false;"
+    - script.stop: ethernet_takeover
+    - script.stop: ethernet_takeover_check
+    - lambda: |-
+        id(ethernet_expected) = false;
+        id(ethernet_takeover_failed) = false;
     - wifi.enable:
     - component.update: network_connection
 
@@ -256,7 +292,12 @@ api:
   id: api_1
   # Sendspin works without an API client, so don't reboot for lack of one
   reboot_timeout: 0s
+  # Dials Home Assistant back, so a new IP doesn't strand it
+  outgoing_connection:
+    delay: 10s
   encryption:
+  on_client_connected:
+    - lambda: "id(home_assistant_seen) = true;"
 
 globals:
   - id: cycleCounter
@@ -283,8 +324,20 @@ globals:
     type: bool
     restore_value: yes
     initial_value: 'false'
-  # WiFi has connected before; the recovery probe never runs otherwise
+  # WiFi has connected before
   - id: wifi_provisioned
+    type: bool
+    restore_value: yes
+    initial_value: 'false'
+  - id: ethernet_link
+    type: std::atomic<bool>
+  # HA never reached us over Ethernet; keep WiFi too
+  - id: ethernet_takeover_failed
+    type: bool
+    restore_value: yes
+    initial_value: 'false'
+  # Music Assistant-only units skip the reachability check
+  - id: home_assistant_seen
     type: bool
     restore_value: yes
     initial_value: 'false'
@@ -499,6 +552,13 @@ number:
     optimistic: true
     restore_value: true
     initial_value: -40
+    # Takes effect now, even mid-announcement
+    on_value:
+      - mixer_speaker.apply_ducking:
+          id: media_mixer_input
+          decibel_reduction: !lambda |-
+            return id(external_media_player).state == media_player::MEDIA_PLAYER_STATE_ANNOUNCING ? (uint8_t) -x : 0;
+          duration: 100ms
 
   # Onboard LED brightness while an announcement plays (0 = LED stays off)
   - platform: template
@@ -552,10 +612,12 @@ select:
                   id: output_router
                   target_speaker: spdif_speaker
             else:
+              - script.execute: line_in_signal_detection_release
+              - script.wait: line_in_signal_detection_release
               # A Line In stream holds the DAC's port; line_in.yaml switches back when it stops
               - if:
                   condition:
-                    lambda: "return !id(sendspin_hub)->is_source_streaming();"
+                    lambda: 'return id(audio_output).current_option() == "Analog" && !id(sendspin_hub)->is_source_streaming();'
                   then:
                     - router.speaker.switch_output:
                         id: output_router
@@ -717,29 +779,34 @@ media_player:
                 id: media_mixer_input
                 decibel_reduction: !lambda "return (uint8_t) -id(announcement_ducking).state;"
                 duration: 0.0s
+            # Timeouts so a stalled announcement can't hold the duck
             - wait_until:
-                media_player.is_announcing: external_media_player
+                condition:
+                  media_player.is_announcing: external_media_player
+                timeout: 5s
             - wait_until:
-                - not:
+                condition:
+                  not:
                     media_player.is_announcing: external_media_player
+                timeout: 10min
             - mixer_speaker.apply_ducking:
                 id: media_mixer_input
                 decibel_reduction: 0
                 duration: 1.0s
             - light.turn_off:
                 id: rgb_light
-            - lambda: id(announcement_triggered) = false;
+            # on_state clears announcement_triggered once announcing ends
 
     on_state:
       # pcm5122 boots muted; unmute (idempotent)
       - audio_dac.mute_off: external_dac
+      # Never leave music ducked without an announcement
       - if:
           condition:
-            and:
-              - lambda: return (!id(announcement_triggered));
-              - not:
-                  media_player.is_announcing: external_media_player
+            not:
+              media_player.is_announcing: external_media_player
           then:
+            - lambda: id(announcement_triggered) = false;
             - mixer_speaker.apply_ducking:
                 id: media_mixer_input
                 decibel_reduction: 0
@@ -750,7 +817,7 @@ media_player:
 
 
 interval:
-  # Retry a released WiFi while on Ethernet
+  # Rejoins WiFi when Home Assistant needs it
   - id: wifi_recovery_interval
     interval: 10min
     then:
@@ -760,7 +827,7 @@ interval:
               - ethernet.connected:
               - not:
                   wifi.enabled:
-              - lambda: "return id(wifi_provisioned);"
+              - lambda: "return id(wifi_provisioned) && id(ethernet_takeover_failed);"
           then:
             - script.execute: wifi_recovery_probe
 
@@ -807,6 +874,69 @@ script:
                      heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= 10240;
       - component.update: update_http_request
 
+  # Moves everything to Ethernet once stable and idle
+  - id: ethernet_takeover
+    mode: restart
+    then:
+      - delay: 30s
+      - wait_until:
+          condition:
+            for:
+              time: 30s
+              condition:
+                lambda: |-
+                  const auto state = id(external_media_player).state;
+                  return state != media_player::MEDIA_PLAYER_STATE_PLAYING &&
+                         state != media_player::MEDIA_PLAYER_STATE_PAUSED &&
+                         state != media_player::MEDIA_PLAYER_STATE_ANNOUNCING &&
+                         !id(sendspin_hub)->is_source_streaming();
+      - if:
+          condition:
+            and:
+              - ethernet.connected:
+              - wifi.enabled:
+              - lambda: "return !id(ethernet_takeover_failed);"
+          then:
+            # Home Assistant dials back in over Ethernet
+            - lambda: |-
+                for (auto &client : api::global_api_server->active_clients()) {
+                  api::DisconnectRequest req;
+                  (void) client->send_message(req);
+                }
+            - delay: 1s
+            - script.execute: wifi_release_radio
+            - if:
+                condition:
+                  lambda: "return id(home_assistant_seen);"
+                then:
+                  - script.execute: ethernet_takeover_check
+
+  # Brings WiFi back if Home Assistant can't reach Ethernet
+  - id: ethernet_takeover_check
+    mode: restart
+    then:
+      - delay: 10s
+      - wait_until:
+          condition:
+            api.connected:
+              state_subscription_only: true
+          timeout: 5min
+      - if:
+          condition:
+            and:
+              - not:
+                  api.connected:
+                    state_subscription_only: true
+              - ethernet.connected:
+              - not:
+                  wifi.enabled:
+          then:
+            - lambda: |-
+                ESP_LOGW("network", "Home Assistant didn't reconnect over Ethernet; keeping WiFi on too");
+                id(ethernet_takeover_failed) = true;
+                id(ethernet_expected) = false;
+            - wifi.enable:
+
   # Restarting WiFi as an announcement starts on low internal RAM can crash the unit, so probe only after a minute
   # with RAM to spare, and if playback starts meanwhile, release the radio once its pipeline is up
   - id: wifi_recovery_probe
@@ -846,7 +976,7 @@ script:
                   - script.execute: wifi_release_radio
 
   - id: wifi_release_radio
-    # Also bounces ESP-NOW so it re-inits standalone for the WizMote
+    # Keeps the radio running for ESP-NOW, so a WizMote still works
     then:
       - lambda: "id(ethernet_expected) = true;"
       - if:
@@ -859,13 +989,20 @@ script:
             - delay: 500ms
             - lambda: "App.safe_reboot();"
           else:
+            # While WiFi still runs the driver, so ESP-NOW never has to start one itself
+            - script.execute: wizmote_radio_start
             - wifi.disable:
             - lambda: |-
                 if (id(captive_portal_1).is_active()) {
                   id(captive_portal_1).end();
                 }
-                id(espnow_component).disable();
-                id(espnow_component).enable();
+                // wifi.disable stopped the driver under ESP-NOW, so start it again. Restarting ESP-NOW instead
+                // initialises the driver a second time, which reboots the unit on ESP-IDF 6
+                if (!id(espnow_component).is_disabled()) {
+                  esp_wifi_set_mode(WIFI_MODE_STA);
+                  if (esp_wifi_start() != ESP_OK)
+                    ESP_LOGW("network", "The WizMote radio didn't restart; the remote won't work until a reboot");
+                }
 
   - id: apply_ota_source
     then:
