@@ -995,7 +995,7 @@ script:
             - lambda: "App.safe_reboot();"
           else:
             # While WiFi still runs the driver, so ESP-NOW never has to start one itself
-            - lambda: "id(espnow_component).enable();"
+            - script.execute: wizmote_radio_start
             - wifi.disable:
             - lambda: |-
                 if (id(captive_portal_1).is_active()) {
