@@ -238,8 +238,12 @@ script:
                 warned = true;
                 return;
               }
+            } else if (id(wifi_1).is_disabled()) {
+              // A driver left over from WiFi: starting ESP-NOW now would initialise it a second time
+              return;
             }
             id(espnow_component).enable();
+            id(wizmote_status).update();
           }
           warned = false;
           const std::string &mac = id(wizmote_mac_address).state;

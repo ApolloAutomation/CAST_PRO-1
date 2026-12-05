@@ -1000,9 +1000,11 @@ script:
                 }
                 // wifi.disable stopped the driver under ESP-NOW, so start it again. Restarting ESP-NOW instead
                 // initialises the driver a second time, which reboots the unit on ESP-IDF 6
-                esp_wifi_set_mode(WIFI_MODE_STA);
-                if (esp_wifi_start() != ESP_OK)
-                  ESP_LOGW("network", "The WizMote radio didn't restart; the remote won't work until a reboot");
+                if (!id(espnow_component).is_disabled()) {
+                  esp_wifi_set_mode(WIFI_MODE_STA);
+                  if (esp_wifi_start() != ESP_OK)
+                    ESP_LOGW("network", "The WizMote radio didn't restart; the remote won't work until a reboot");
+                }
 
   - id: apply_ota_source
     then:
