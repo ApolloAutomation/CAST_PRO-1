@@ -329,15 +329,15 @@ interval:
               sendspin_state == media_source::MediaSourceState::PLAYING ||
               sendspin_state == media_source::MediaSourceState::PAUSED ||
               http_active(id(http_media_source)) || http_active(id(http_announcement_source));
-          // With the DAC already running, playback has nothing left to allocate from I2S, so less is needed
-          const bool dac_up = !id(dac_speaker).is_stopped();
+          // With the DAC already running on Analog, playback has nothing left to allocate from I2S, so less is needed
+          const bool dac_up = !id(dac_speaker).is_stopped() && id(audio_output).current_option() == "Analog";
           const bool quiet_now = enabled && !streaming && !playing;
           const bool idle = quiet_now && free_ram >= (dac_up ? 32768 : 40960);
           if (!idle)
             idle_since = 0;
           else if (idle_since == 0)
             idle_since = now;
-          // Says once per quiet spell when only memory keeps detection from listening
+          // Says once per quiet spell when memory keeps detection from listening
           static uint32_t quiet_since = 0;
           static bool ram_warned = false;
           if (!quiet_now) {
@@ -345,7 +345,7 @@ interval:
             ram_warned = false;
           } else if (quiet_since == 0) {
             quiet_since = now;
-          } else if (!ram_warned && !id(line_sense_holding) && now - quiet_since >= 30000 &&
+          } else if (!ram_warned && !id(line_sense_holding) && !failed && now - quiet_since >= 30000 &&
                      (free_ram < (dac_up ? 49152 : 57344) ||
                       heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < 16384)) {
             ram_warned = true;
@@ -381,6 +381,10 @@ interval:
             } else {
               // Tries again in 5 s
               idle_since = now;
+              if (!ram_warned) {
+                ram_warned = true;
+                ESP_LOGW("line_in", "Line In Signal Detection isn't listening: free memory is too fragmented");
+              }
             }
           }
 
