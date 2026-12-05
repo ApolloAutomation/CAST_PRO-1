@@ -74,6 +74,8 @@ Install updates from the **Firmware Update** entity on the device page. **Firmwa
 
 The CAST PRO-1 gives you full Home Assistant control over a paired Wiz WizMote. Turn on **WizMote Auto-Discovery** and press a button on the remote to pair it. Each of the nine buttons (On, Off, Night, Brightness Up/Down, and 1–4) can be set to Nothing, Play, Pause, Play / Pause, Next/Previous Track, Volume Up/Down, Toggle Light (the onboard LEDs), or Send HA Event. The defaults give you media controls out of the box.
 
+With Ethernet plugged in, after a restart the radio the remote uses stays off until a remote is paired or **WizMote Auto-Discovery** is turned on. If the switch turns itself back off, stop playback and try again.
+
 Set any button to **Send HA Event** to trigger a custom Home Assistant action, like playing a Music Assistant playlist, toggling a room's lights, or running a scene or script. See [WizMote control](https://wiki.apolloautomation.com/products/castpro1/examples/wizmote-blueprint/) for the blueprint.
 
 ## Announcements
