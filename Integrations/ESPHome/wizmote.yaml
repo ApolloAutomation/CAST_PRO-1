@@ -37,19 +37,10 @@ button:
     icon: "mdi:close-circle"
     entity_category: config
     on_press:
-      - lambda: |-
-          std::string mac = id(wizmote_mac_address).state;
-          if (mac != "00:00:00:00:00:00" && mac != "" && mac.length() == 17) {
-            std::array<uint8_t, 6> mac_bytes;
-            int parsed = sscanf(mac.c_str(), "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx",
-                               &mac_bytes[0], &mac_bytes[1], &mac_bytes[2],
-                               &mac_bytes[3], &mac_bytes[4], &mac_bytes[5]);
-            if (parsed == 6) {
-              id(espnow_component).del_peer(mac_bytes.data());
-            }
-          }
-          id(wizmote_mac_address).publish_state("00:00:00:00:00:00");
-      - lambda: 'id(wizmote_status).update();'
+      # Saved to flash, so the pairing stays cleared after a reboot; on_value removes the peer
+      - text.set:
+          id: wizmote_mac_address
+          value: "00:00:00:00:00:00"
 
 switch:
   - platform: template
@@ -60,6 +51,12 @@ switch:
     optimistic: true
     restore_mode: ALWAYS_OFF
     on_turn_on:
+      - script.execute: wizmote_radio_start
+      - if:
+          condition:
+            lambda: "return id(espnow_component).is_disabled();"
+          then:
+            - switch.turn_off: wizmote_discovery_mode
       - lambda: 'id(wizmote_status).update();'
     on_turn_off:
       - lambda: 'id(wizmote_status).update();'
@@ -216,6 +213,7 @@ text:
           condition:
             lambda: 'return (x != "00:00:00:00:00:00" && x != "");'
           then:
+            - script.execute: wizmote_radio_start
             - espnow.peer.add:
                 address: !lambda |-
                   std::string mac = x;
@@ -228,6 +226,22 @@ text:
       - lambda: 'id(wizmote_status).update();'
 
 script:
+  # Starts ESP-NOW on a unit that booted without it (on Ethernet with no WizMote paired)
+  - id: wizmote_radio_start
+    then:
+      - lambda: |-
+          if (!id(espnow_component).is_disabled())
+            return;
+          // With WiFi off, ESP-NOW starts the WiFi driver for itself, and the unit reboots if that runs out of
+          // internal RAM
+          if (id(wifi_1).is_disabled() &&
+              (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < 65536 ||
+               heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < 8192)) {
+            ESP_LOGW("wizmote", "Not enough free memory to start the WizMote radio; stop playback and try again");
+            return;
+          }
+          id(espnow_component).enable();
+
   - id: run_wizmote_action
     parameters:
       action: string
@@ -396,6 +410,9 @@ interval:
               - not:
                   wifi.enabled:
               - lambda: |-
+                  // Setting a channel while ESP-NOW is off marks it failed until a reboot
+                  if (id(espnow_component).is_disabled())
+                    return false;
                   std::string mac = id(wizmote_mac_address).state;
                   bool want = id(wizmote_discovery_mode).state ||
                               (mac != "00:00:00:00:00:00" && mac != "");
