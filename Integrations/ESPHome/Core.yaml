@@ -1,5 +1,5 @@
 substitutions:
-  version: "26.12.5.3"
+  version: "26.12.5.4"
   stable_manifest_base: "https://apolloautomation.github.io/CAST_PRO-1"
   beta_manifest_base: "https://github.com/ApolloAutomation/CAST_PRO-1/releases/download/beta-fw"
   ota_stable_manifest: "${stable_manifest_base}/firmware/manifest.json"
@@ -17,8 +17,9 @@ esphome:
   friendly_name: Apollo CAST_PRO-1
   comment: Apollo CAST_PRO-1
   name_add_mac_suffix: true
-  # The Sendspin source role arrives in 2026.11; never a b1 here, since ESPHome sorts a release below its betas
-  min_version: 2026.11.0
+  # Full duplex on the DAC and Line In port only fits in internal RAM with the smaller I2S DMA buffers that ESPHome
+  # 2027.1 uses with execute_from_psram. Never a b1 here, since ESPHome sorts a release below its betas
+  min_version: 2027.1.0
   includes:
     - <lwip/dns.h>
     - <esp_wifi.h>
@@ -256,13 +257,13 @@ esp32:
     version: recommended
     advanced:
       flash_chip: generic
+      # Code and read-only data run from PSRAM. Set here, not as raw sdkconfig options, so ESPHome knows and
+      # uses its smaller I2S DMA buffers
+      execute_from_psram: true
     sdkconfig_options:
       CONFIG_ESP32S3_DATA_CACHE_32KB: "y"
       CONFIG_ESP32S3_DATA_CACHE_LINE_64B: "y"
       CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB: "y"
-
-      CONFIG_SPIRAM_RODATA: "y"
-      CONFIG_SPIRAM_FETCH_INSTRUCTIONS: "y"
 
       # Allocate BT in PSRAM so internal RAM stays free for audio
       CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST: "y"
@@ -612,16 +613,9 @@ select:
                   id: output_router
                   target_speaker: spdif_speaker
             else:
-              - script.execute: line_in_signal_detection_release
-              - script.wait: line_in_signal_detection_release
-              # A Line In stream holds the DAC's port; line_in.yaml switches back when it stops
-              - if:
-                  condition:
-                    lambda: 'return id(audio_output).current_option() == "Analog" && !id(sendspin_hub)->is_source_streaming();'
-                  then:
-                    - router.speaker.switch_output:
-                        id: output_router
-                        target_speaker: dac_speaker
+              - router.speaker.switch_output:
+                  id: output_router
+                  target_speaker: dac_speaker
 
 audio_dac:
   - platform: pcm5122
@@ -630,12 +624,13 @@ audio_dac:
     address: 0x4D
     bits_per_sample: 32bit
 
-# The DAC and the Line In ADC share this port and can't run together; SPDIF has the other
+# The DAC and the Line In ADC share this port's clocks and run together; SPDIF has the other
 i2s_audio:
   - id: i2s_main
     i2s_lrclk_pin: GPIO7
     i2s_bclk_pin: GPIO14
     i2s_mclk_pin: GPIO17
+    full_duplex: true
   - id: i2s_spdif
 
 speaker:
@@ -645,6 +640,7 @@ speaker:
     sample_rate: 48000
     i2s_dout_pin: GPIO9
     bits_per_sample: 32bit
+    # 256 distorts in full duplex
     mclk_multiple: 512
     dac_type: external
     channel: stereo
@@ -709,6 +705,7 @@ microphone:
     i2s_din_pin: GPIO15
     sample_rate: 48000
     bits_per_sample: 32bit
+    # Must match dac_speaker
     mclk_multiple: 512
     channel: stereo
 

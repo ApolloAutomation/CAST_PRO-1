@@ -11,20 +11,18 @@ globals:
     type: bool
     restore_value: no
     initial_value: 'false'
-  # The ADC task reboots the unit if its buffers don't fit in internal RAM, so try them first: 4 RX DMA buffers, the
-  # task stack, the sample buffer, then the stream's converted samples
+  # The ADC task reboots the unit if its buffers don't fit in internal RAM, so try them first: its 4096 B stack, then
+  # twice its 3072 B sample buffer and the stream's 1536 B copy. The port's DMA buffers are allocated at boot
   - id: line_in_ram_ok
     type: std::function<bool()>
     restore_value: no
     initial_value: |-
       []() {
-        const size_t sizes[] = {2048, 2048, 2048, 2048, 4096 + 512, 6144 + 512, 3072 + 512};
-        void *trial[7] = {};
+        const size_t sizes[] = {4096 + 512, 6144 + 512, 3072 + 512};
+        void *trial[3] = {};
         bool ok = true;
-        for (int i = 0; ok && i < 7; i++) {
-          const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT | (i < 4 ? MALLOC_CAP_DMA : 0);
-          ok = (trial[i] = heap_caps_malloc(sizes[i], caps)) != nullptr;
-        }
+        for (int i = 0; ok && i < 3; i++)
+          ok = (trial[i] = heap_caps_malloc(sizes[i], MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)) != nullptr;
         for (void *p : trial)
           heap_caps_free(p);
         return ok;
@@ -44,6 +42,15 @@ globals:
     type: bool
     restore_value: no
     initial_value: 'true'
+  # Set by the stream triggers, read by the signal monitor
+  - id: line_sense_stream_started
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: line_sense_stream_stopped
+    type: bool
+    restore_value: no
+    initial_value: 'false'
   # Written by the ADC task: the last ~0.1 s window's power (float bits) and a count of windows
   - id: line_sense_power
     type: std::atomic<uint32_t>
@@ -60,6 +67,10 @@ esphome:
     - priority: 700
       then:
         - lambda: |-
+            // Full duplex holds the DAC and Line In port's DMA buffers from boot. Next to S/PDIF's they only fit in
+            // internal RAM at the sizes ESPHome uses with execute_from_psram
+            static_assert(I2S_AUDIO_SPEAKER_DMA_BUFFERS_COUNT <= 3 && I2S_AUDIO_SPDIF_DMA_BUFFERS_COUNT <= 6,
+                          "Needs esp32 framework advanced execute_from_psram: true");
             ::sendspin::SourceRoleConfig cfg;
             cfg.sample_rate = 48000;
             cfg.channels = 2;
@@ -127,29 +138,13 @@ sendspin:
           }
           id(line_sense_handed_over) = id(line_sense_holding);
           id(line_sense_holding) = false;
-      # The ADC shares the analog DAC's I2S port, so this unit plays on Optical while streaming
-      - if:
-          condition:
-            lambda: 'return id(audio_output).current_option() == "Analog";'
-          then:
-            - logger.log:
-                level: WARN
-                format: "Line In shares the Analog output's port; this unit plays on Optical while streaming"
-      - router.speaker.switch_output:
-          id: output_router
-          target_speaker: spdif_speaker
-      - speaker.stop: dac_speaker
+          id(line_sense_stream_started) = true;
       - script.execute: line_in_capture_start
     on_streaming_stopped:
       - script.stop: line_in_capture_start
-      - lambda: "id(line_sense_handed_over) = false;"
-      - if:
-          condition:
-            lambda: 'return id(audio_output).current_option() == "Analog";'
-          then:
-            - router.speaker.switch_output:
-                id: output_router
-                target_speaker: dac_speaker
+      - lambda: |-
+          id(line_sense_handed_over) = false;
+          id(line_sense_stream_stopped) = true;
 
 select:
   # Compressed (Opus, ~128 kbps) suits WiFi; Lossless (PCM, ~1.5 Mbps) needs Ethernet or strong WiFi.
@@ -175,7 +170,7 @@ select:
 
 switch:
   # Tells Music Assistant when Line In audio starts and stops, for its "Automatically play line-in on" setting.
-  # Listens while idle on Optical and while Line In streams
+  # Listens while nothing plays and while Line In streams
   - platform: template
     id: line_in_signal_detection
     name: "Line In Signal Detection"
@@ -273,8 +268,8 @@ interval:
             id(line_in_clipping).publish_state(false);
           }
 
-  # Listens while idle only on Optical, where the analog DAC never needs the ADC's port, and gives the port back as
-  # soon as anything plays. Only changes are sent to Music Assistant
+  # Listens while nothing plays, and stops as soon as something does, to leave its RAM to playback. Only changes are
+  # sent to Music Assistant
   - id: line_in_signal_monitor
     interval: 50ms
     startup_delay: 60s
@@ -284,11 +279,41 @@ interval:
           static uint32_t last_window = 0, loud = 0, quiet = 0, level_windows = 0;
           static float level_power = 0;
           static int8_t sensed = -1;  // -1 unknown, 0 absent, 1 present
-          static bool armed = false, failed = false;
+          static uint32_t stream_loud = 0, forced_at = 0;
+          static bool armed = false, failed = false, stream_heard = false, forced = false;
           const uint32_t now = millis();
           const bool enabled = id(line_in_signal_detection).state;
           const bool streaming = id(sendspin_hub)->is_source_streaming();
           const size_t free_ram = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+
+          // A stream start cancels Music Assistant's pending stop
+          if (id(line_sense_stream_started)) {
+            id(line_sense_stream_started) = false;
+            stream_heard = false;
+            stream_loud = 0;
+            if (!id(line_sense_reported)) {
+              forced = true;
+              forced_at = now;
+              id(line_sense_reported) = true;
+              id(sendspin_hub)->set_source_signal(true);
+              ESP_LOGI("line_in", "Line In signal present: a stream started");
+            }
+          }
+          // An unheard or brief stream gives forced present back
+          if (id(line_sense_stream_stopped)) {
+            id(line_sense_stream_stopped) = false;
+            // A quick restart keeps forced for the new stream
+            if (!streaming) {
+              if (forced && (!stream_heard || now - forced_at < 2500) && id(line_sense_reported)) {
+                id(line_sense_reported) = false;
+                id(sendspin_hub)->set_source_signal(false);
+                sensed = -1;
+                armed = false;
+                ESP_LOGI("line_in", "Line In signal absent: the stream ended unheard");
+              }
+              forced = false;
+            }
+          }
 
           // From the moment a source starts until its audio has drained
           auto http_active = [](auto *source) {
@@ -298,20 +323,36 @@ interval:
                    (state == media_source::MediaSourceState::IDLE && !source->is_idle());
           };
           const auto sendspin_state = id(sendspin_source)->get_state();
-          // Not the resamplers or mixer inputs: from ESPHome 2026.12 they rest idle and never read as stopped
+          // Player and source states, not the speakers: the DAC keeps running after a track and the rest sit idle
           const bool playing = id(external_media_player).state != media_player::MEDIA_PLAYER_STATE_IDLE ||
               id(sendspin_group_media_player).state == media_player::MEDIA_PLAYER_STATE_PLAYING ||
               sendspin_state == media_source::MediaSourceState::PLAYING ||
               sendspin_state == media_source::MediaSourceState::PAUSED ||
               http_active(id(http_media_source)) || http_active(id(http_announcement_source));
-          const bool idle = enabled && !streaming && !playing && free_ram >= 40960 &&
-              id(audio_output).current_option() == "Optical" &&
-              id(output_router).get_active_output() == id(spdif_speaker) && id(output_router).is_stopped() &&
-              id(spdif_speaker).is_stopped() && id(dac_speaker).is_stopped();
+          // With the DAC already running on Analog, playback has nothing left to allocate from I2S, so less is needed
+          const bool dac_up = !id(dac_speaker).is_stopped() && id(audio_output).current_option() == "Analog";
+          const bool quiet_now = enabled && !streaming && !playing;
+          const bool idle = quiet_now && free_ram >= (dac_up ? 32768 : 40960);
           if (!idle)
             idle_since = 0;
           else if (idle_since == 0)
             idle_since = now;
+          // Says once per quiet spell when memory keeps detection from listening
+          static uint32_t quiet_since = 0;
+          static bool ram_warned = false;
+          if (!quiet_now) {
+            quiet_since = 0;
+            ram_warned = false;
+          } else if (quiet_since == 0) {
+            quiet_since = now;
+          } else if (!ram_warned && !id(line_sense_holding) && !failed && now - quiet_since >= 30000 &&
+                     (free_ram < (dac_up ? 49152 : 57344) ||
+                      heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < 16384)) {
+            ram_warned = true;
+            ESP_LOGW("line_in", "Line In Signal Detection isn't listening: %u B free, largest block %u B",
+                     (unsigned) free_ram,
+                     (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+          }
 
           if (id(line_sense_holding)) {
             const bool stuck = !id(line_in_adc).is_running() && now - hold_start > 3000;
@@ -329,7 +370,7 @@ interval:
                      id(line_in_adc).is_stopped() && !id(check_for_update).is_running() &&
                      (id(wifi_1).is_disabled() || !id(wifi_recovery_probe).is_running()) &&
                      xTaskGetHandle("update_task") == nullptr &&
-                     free_ram >= 65536 &&
+                     free_ram >= (dac_up ? 49152 : 57344) &&
                      heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= 16384) {
             if (id(line_in_ram_ok)()) {
               id(line_in_adc).start();
@@ -340,6 +381,10 @@ interval:
             } else {
               // Tries again in 5 s
               idle_since = now;
+              if (!ram_warned) {
+                ram_warned = true;
+                ESP_LOGW("line_in", "Line In Signal Detection isn't listening: free memory is too fragmented");
+              }
             }
           }
 
@@ -353,10 +398,8 @@ interval:
               playing_since = 0;
             else if (playing_since == 0)
               playing_since = now;
-            // After a minute of other playback, away from Optical, or with detection off, the next reading is only a
-            // baseline
-            if (!enabled || id(audio_output).current_option() != "Optical" ||
-                (playing_since != 0 && now - playing_since > 60000)) {
+            // After a minute of other playback, or with detection off, the next reading is only a baseline
+            if (!enabled || (playing_since != 0 && now - playing_since > 60000)) {
               sensed = -1;
               armed = false;
             }
@@ -397,6 +440,12 @@ interval:
           // Counted windows, so a thump doesn't start a signal. During a stream, and for the shorter first reading, run-out
           // groove clicks only delay the end; while idle, a pause in an already playing source doesn't end it
           const float on_db = id(line_in_signal_threshold).state;
+          // Heard only from this stream's own loud windows
+          if (streaming) {
+            stream_loud = db >= on_db ? stream_loud + 1 : (stream_loud > 0 ? stream_loud - 1 : 0);
+            if (stream_loud >= 5)
+              stream_heard = true;
+          }
           const uint32_t penalty = streaming || sensed < 0 ? 2 : 10;
           loud = db >= on_db ? loud + 1 : (loud > 0 ? loud - 1 : 0);
           quiet = db < on_db - 6.0f ? quiet + 1 : (quiet > penalty ? quiet - penalty : 0);
@@ -413,10 +462,11 @@ interval:
           if (sensed == 0)
             armed = true;
 
-          // Absent always; present after a rise heard while listening, or during a stream, so a source that was
+          // Absent while idle; present after a rise heard while listening, or during a stream, so a source that was
           // already playing when listening began doesn't autostart unless it first goes quiet for a few seconds
           bool present = id(line_sense_reported);
-          if (sensed == 0)
+          // A stream reports absent only after hearing audio
+          if (sensed == 0 && (!streaming || stream_heard))
             present = false;
           else if (armed || streaming)
             present = true;
@@ -427,8 +477,8 @@ interval:
           ESP_LOGI("line_in", "Line In signal %s", present ? "present" : "absent");
 
 script:
-  # The mic task reboots the unit if its sample buffer doesn't fit in internal RAM, so start it only once the DAC
-  # has let go of the port and a trial of the same allocations succeeds
+  # The mic task reboots the unit if its sample buffer doesn't fit in internal RAM, so start it only once a trial
+  # of the same allocations succeeds
   - id: line_in_capture_start
     mode: restart
     then:
@@ -443,8 +493,8 @@ script:
                   lambda: |-
                     if (!id(sendspin_hub)->is_source_streaming())
                       return true;
-                    // Also waits for a detection run that just ended to free its buffers
-                    if (!id(dac_speaker).is_stopped() || !id(line_in_adc).is_stopped())
+                    // Waits for a detection run that just ended to free its buffers
+                    if (!id(line_in_adc).is_stopped())
                       return false;
                     static uint32_t last_try = 0;
                     if (millis() - last_try < 100)
@@ -460,30 +510,23 @@ script:
                 condition:
                   lambda: "return id(line_in_can_start) && id(sendspin_hub)->is_source_streaming();"
                 then:
+                  - logger.log:
+                      level: INFO
+                      tag: line_in
+                      format: "Line In capture started"
                   - microphone.capture: line_in_adc
                 else:
                   - if:
                       condition:
                         lambda: "return id(sendspin_hub)->is_source_streaming();"
                       then:
-                        - logger.log:
-                            level: WARN
-                            format: "Line In couldn't start: not enough free memory"
-
-  # Gives the ADC's port back before the Analog output needs it
-  - id: line_in_signal_detection_release
-    mode: restart
-    then:
-      - lambda: |-
-          if (id(line_sense_holding)) {
-            id(line_in_adc).stop();
-            id(line_sense_holding) = false;
-          }
-      # Also covers a start the monitor just released
-      - wait_until:
-          condition:
-            lambda: "return id(line_in_adc).is_stopped() || id(sendspin_hub)->is_source_streaming();"
-          timeout: 200ms
+                        - lambda: |-
+                            const char *why = !id(line_in_adc).is_stopped() ? "the input didn't stop"
+                                              : xTaskGetHandle("update_task") != nullptr ? "an update check is running"
+                                                                                         : "not enough free memory";
+                            ESP_LOGW("line_in", "Line In couldn't start: %s (free %u, largest block %u)", why,
+                                     (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                                     (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 
   - id: line_in_streaming_restart
     mode: restart
