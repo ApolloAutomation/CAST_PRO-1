@@ -11,20 +11,18 @@ globals:
     type: bool
     restore_value: no
     initial_value: 'false'
-  # The ADC task reboots the unit if its buffers don't fit in internal RAM, so try them first: 4 RX DMA buffers, the
-  # task stack, the sample buffer, then the stream's converted samples
+  # The ADC task reboots the unit if its buffers don't fit in internal RAM, so try them first: the task stack, the
+  # sample buffer, then the stream's converted samples. The port keeps its DMA buffers from boot
   - id: line_in_ram_ok
     type: std::function<bool()>
     restore_value: no
     initial_value: |-
       []() {
-        const size_t sizes[] = {2048, 2048, 2048, 2048, 4096 + 512, 6144 + 512, 3072 + 512};
-        void *trial[7] = {};
+        const size_t sizes[] = {4096 + 512, 7680 + 512, 3840 + 512};
+        void *trial[3] = {};
         bool ok = true;
-        for (int i = 0; ok && i < 7; i++) {
-          const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT | (i < 4 ? MALLOC_CAP_DMA : 0);
-          ok = (trial[i] = heap_caps_malloc(sizes[i], caps)) != nullptr;
-        }
+        for (int i = 0; ok && i < 3; i++)
+          ok = (trial[i] = heap_caps_malloc(sizes[i], MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)) != nullptr;
         for (void *p : trial)
           heap_caps_free(p);
         return ok;
@@ -137,31 +135,12 @@ sendspin:
           id(line_sense_handed_over) = id(line_sense_holding);
           id(line_sense_holding) = false;
           id(line_sense_stream_started) = true;
-      # The ADC shares the analog DAC's I2S port, so this unit plays on Optical while streaming
-      - if:
-          condition:
-            lambda: 'return id(audio_output).current_option() == "Analog";'
-          then:
-            - logger.log:
-                level: WARN
-                format: "Line In shares the Analog output's port; this unit plays on Optical while streaming"
-      - router.speaker.switch_output:
-          id: output_router
-          target_speaker: spdif_speaker
-      - speaker.stop: dac_speaker
       - script.execute: line_in_capture_start
     on_streaming_stopped:
       - script.stop: line_in_capture_start
       - lambda: |-
           id(line_sense_handed_over) = false;
           id(line_sense_stream_stopped) = true;
-      - if:
-          condition:
-            lambda: 'return id(audio_output).current_option() == "Analog";'
-          then:
-            - router.speaker.switch_output:
-                id: output_router
-                target_speaker: dac_speaker
 
 select:
   # Compressed (Opus, ~128 kbps) suits WiFi; Lossless (PCM, ~1.5 Mbps) needs Ethernet or strong WiFi.
@@ -187,7 +166,7 @@ select:
 
 switch:
   # Tells Music Assistant when Line In audio starts and stops, for its "Automatically play line-in on" setting.
-  # Listens while idle on Optical and while Line In streams
+  # Listens while idle and while Line In streams
   - platform: template
     id: line_in_signal_detection
     name: "Line In Signal Detection"
@@ -285,8 +264,7 @@ interval:
             id(line_in_clipping).publish_state(false);
           }
 
-  # Listens while idle only on Optical, where the analog DAC never needs the ADC's port, and gives the port back as
-  # soon as anything plays. Only changes are sent to Music Assistant
+  # Listens only while idle, so playback keeps the RAM. Only changes are sent to Music Assistant
   - id: line_in_signal_monitor
     interval: 50ms
     startup_delay: 60s
@@ -339,18 +317,18 @@ interval:
                    state == media_source::MediaSourceState::PAUSED ||
                    (state == media_source::MediaSourceState::IDLE && !source->is_idle());
           };
+          // The analog chain idles without stopping
+          auto settled = [](speaker::Speaker *s) { return s->is_stopped() || s->is_played_out(); };
           const auto sendspin_state = id(sendspin_source)->get_state();
           const bool playing = id(external_media_player).state != media_player::MEDIA_PLAYER_STATE_IDLE ||
               id(sendspin_group_media_player).state == media_player::MEDIA_PLAYER_STATE_PLAYING ||
               sendspin_state == media_source::MediaSourceState::PLAYING ||
               sendspin_state == media_source::MediaSourceState::PAUSED ||
               http_active(id(http_media_source)) || http_active(id(http_announcement_source)) ||
-              !id(media_resampling_speaker).is_stopped() || !id(announcement_resampling_speaker).is_stopped() ||
-              !id(media_mixer_input).is_stopped() || !id(announcement_mixer_input).is_stopped();
-          const bool idle = enabled && !streaming && !playing && free_ram >= 40960 &&
-              id(audio_output).current_option() == "Optical" &&
-              id(output_router).get_active_output() == id(spdif_speaker) && id(output_router).is_stopped() &&
-              id(spdif_speaker).is_stopped() && id(dac_speaker).is_stopped();
+              !settled(id(media_resampling_speaker)) || !settled(id(announcement_resampling_speaker)) ||
+              !settled(id(media_mixer_input)) || !settled(id(announcement_mixer_input));
+          const bool idle = enabled && !streaming && !playing && free_ram >= 32768 &&
+              settled(id(output_router)) && id(spdif_speaker).is_stopped() && settled(id(dac_speaker));
           if (!idle)
             idle_since = 0;
           else if (idle_since == 0)
@@ -372,7 +350,7 @@ interval:
                      id(line_in_adc).is_stopped() && !id(check_for_update).is_running() &&
                      (id(wifi_1).is_disabled() || !id(wifi_recovery_probe).is_running()) &&
                      xTaskGetHandle("update_task") == nullptr &&
-                     free_ram >= 65536 &&
+                     free_ram >= 49152 &&
                      heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= 16384) {
             if (id(line_in_ram_ok)()) {
               id(line_in_adc).start();
@@ -396,10 +374,8 @@ interval:
               playing_since = 0;
             else if (playing_since == 0)
               playing_since = now;
-            // After a minute of other playback, away from Optical, or with detection off, the next reading is only a
-            // baseline
-            if (!enabled || id(audio_output).current_option() != "Optical" ||
-                (playing_since != 0 && now - playing_since > 60000)) {
+            // After a minute of other playback, or with detection off, the next reading is only a baseline
+            if (!enabled || (playing_since != 0 && now - playing_since > 60000)) {
               sensed = -1;
               armed = false;
             }
@@ -477,8 +453,8 @@ interval:
           ESP_LOGI("line_in", "Line In signal %s", present ? "present" : "absent");
 
 script:
-  # The mic task reboots the unit if its sample buffer doesn't fit in internal RAM, so start it only once the DAC
-  # has let go of the port and a trial of the same allocations succeeds
+  # The mic task reboots the unit if its sample buffer doesn't fit in internal RAM, so start it only once a trial
+  # of the same allocations succeeds
   - id: line_in_capture_start
     mode: restart
     then:
@@ -494,7 +470,7 @@ script:
                     if (!id(sendspin_hub)->is_source_streaming())
                       return true;
                     // Also waits for a detection run that just ended to free its buffers
-                    if (!id(dac_speaker).is_stopped() || !id(line_in_adc).is_stopped())
+                    if (!id(line_in_adc).is_stopped())
                       return false;
                     static uint32_t last_try = 0;
                     if (millis() - last_try < 100)
@@ -521,28 +497,12 @@ script:
                         lambda: "return id(sendspin_hub)->is_source_streaming();"
                       then:
                         - lambda: |-
-                            const char *why = !id(dac_speaker).is_stopped()    ? "the analog output kept the port"
-                                              : !id(line_in_adc).is_stopped() ? "the input didn't stop"
+                            const char *why = !id(line_in_adc).is_stopped() ? "the input didn't stop"
                                               : xTaskGetHandle("update_task") != nullptr ? "an update check is running"
                                                                                          : "not enough free memory";
                             ESP_LOGW("line_in", "Line In couldn't start: %s (free %u, largest block %u)", why,
                                      (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                                      (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-
-  # Gives the ADC's port back before the Analog output needs it
-  - id: line_in_signal_detection_release
-    mode: restart
-    then:
-      - lambda: |-
-          if (id(line_sense_holding)) {
-            id(line_in_adc).stop();
-            id(line_sense_holding) = false;
-          }
-      # Also covers a start the monitor just released
-      - wait_until:
-          condition:
-            lambda: "return id(line_in_adc).is_stopped() || id(sendspin_hub)->is_source_streaming();"
-          timeout: 200ms
 
   - id: line_in_streaming_restart
     mode: restart
