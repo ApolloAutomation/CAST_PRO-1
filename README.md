@@ -36,7 +36,7 @@ Plug a line-level source into the **Analog In** jack (also called Line In), the 
 
 To start Analog In automatically when a record or TV starts playing, turn on **Line In Signal Detection** on the device page. Music Assistant then plays it on this CAST PRO-1 and stops it a minute or so after the sound ends. To play it on another player, go to **Settings → Players** in Music Assistant, open the CAST PRO-1, and change **Automatically play line-in on**.
 
-- The CAST PRO-1 listens for a signal only while nothing else is playing on it.
+- The CAST PRO-1 listens for a signal only while nothing else is playing on it, with either **Audio Output** setting. Turn **Line In Signal Detection** off if you'd rather start Analog In yourself.
 - If a quiet source isn't picked up, or hum starts it, enable the **Line In Signal**, **Line In Level** and **Line In Signal Threshold** entities (disabled by default). Set the threshold about 10 dB above the level shown with nothing playing.
 
 See [Play a source through Analog In](https://wiki.apolloautomation.com/products/castpro1/additional-info/analog-in/) for more.

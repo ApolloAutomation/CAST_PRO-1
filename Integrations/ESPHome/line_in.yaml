@@ -11,8 +11,8 @@ globals:
     type: bool
     restore_value: no
     initial_value: 'false'
-  # The ADC task reboots the unit if its buffers don't fit in internal RAM, so try them first: the task stack, the
-  # sample buffer, then the stream's converted samples. The port's DMA buffers are allocated at boot
+  # The ADC task reboots the unit if its buffers don't fit in internal RAM, so try them first: its 4096 B stack, then
+  # twice its 3072 B sample buffer and the stream's 1536 B copy. The port's DMA buffers are allocated at boot
   - id: line_in_ram_ok
     type: std::function<bool()>
     restore_value: no
@@ -329,11 +329,30 @@ interval:
               sendspin_state == media_source::MediaSourceState::PLAYING ||
               sendspin_state == media_source::MediaSourceState::PAUSED ||
               http_active(id(http_media_source)) || http_active(id(http_announcement_source));
-          const bool idle = enabled && !streaming && !playing && free_ram >= 40960;
+          // With the DAC already running, playback has nothing left to allocate from I2S, so less is needed
+          const bool dac_up = !id(dac_speaker).is_stopped();
+          const bool quiet_now = enabled && !streaming && !playing;
+          const bool idle = quiet_now && free_ram >= (dac_up ? 32768 : 40960);
           if (!idle)
             idle_since = 0;
           else if (idle_since == 0)
             idle_since = now;
+          // Says once per quiet spell when only memory keeps detection from listening
+          static uint32_t quiet_since = 0;
+          static bool ram_warned = false;
+          if (!quiet_now) {
+            quiet_since = 0;
+            ram_warned = false;
+          } else if (quiet_since == 0) {
+            quiet_since = now;
+          } else if (!ram_warned && !id(line_sense_holding) && now - quiet_since >= 30000 &&
+                     (free_ram < (dac_up ? 49152 : 57344) ||
+                      heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < 16384)) {
+            ram_warned = true;
+            ESP_LOGW("line_in", "Line In Signal Detection isn't listening: %u B free, largest block %u B",
+                     (unsigned) free_ram,
+                     (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+          }
 
           if (id(line_sense_holding)) {
             const bool stuck = !id(line_in_adc).is_running() && now - hold_start > 3000;
@@ -351,7 +370,7 @@ interval:
                      id(line_in_adc).is_stopped() && !id(check_for_update).is_running() &&
                      (id(wifi_1).is_disabled() || !id(wifi_recovery_probe).is_running()) &&
                      xTaskGetHandle("update_task") == nullptr &&
-                     free_ram >= 57344 &&
+                     free_ram >= (dac_up ? 49152 : 57344) &&
                      heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= 16384) {
             if (id(line_in_ram_ok)()) {
               id(line_in_adc).start();
