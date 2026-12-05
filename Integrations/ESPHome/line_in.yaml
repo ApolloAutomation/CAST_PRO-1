@@ -298,13 +298,12 @@ interval:
                    (state == media_source::MediaSourceState::IDLE && !source->is_idle());
           };
           const auto sendspin_state = id(sendspin_source)->get_state();
+          // Not the resamplers or mixer inputs: from ESPHome 2026.12 they rest idle and never read as stopped
           const bool playing = id(external_media_player).state != media_player::MEDIA_PLAYER_STATE_IDLE ||
               id(sendspin_group_media_player).state == media_player::MEDIA_PLAYER_STATE_PLAYING ||
               sendspin_state == media_source::MediaSourceState::PLAYING ||
               sendspin_state == media_source::MediaSourceState::PAUSED ||
-              http_active(id(http_media_source)) || http_active(id(http_announcement_source)) ||
-              !id(media_resampling_speaker).is_stopped() || !id(announcement_resampling_speaker).is_stopped() ||
-              !id(media_mixer_input).is_stopped() || !id(announcement_mixer_input).is_stopped();
+              http_active(id(http_media_source)) || http_active(id(http_announcement_source));
           const bool idle = enabled && !streaming && !playing && free_ram >= 40960 &&
               id(audio_output).current_option() == "Optical" &&
               id(output_router).get_active_output() == id(spdif_speaker) && id(output_router).is_stopped() &&
