@@ -26,7 +26,7 @@ Set **Audio Output** on the device page to match what's plugged into the **Analo
 
 ## Analog In (Line In)
 
-Plug a line-level source into the **Analog In** jack (also called Line In), the left of the two 3.5mm jacks. A turntable needs a phono preamp unless it has one built in.
+Plug a line-level source into the **Analog In** jack (also called Line In), the left of the two 3.5mm jacks. A turntable needs a phono preamp unless it has one built in. Analog In needs Music Assistant 2.10.14 or newer (2.11.0b12 or newer on Music Assistant beta). With older versions it plays silence.
 
 1. In Music Assistant, select **Browse**, then **Sendspin Source** followed by your CAST PRO-1's name (Apollo CAST_PRO-1 xxxxxx, unless you renamed it).
 2. Pick the player to hear it on. That can be the CAST PRO-1 itself or any other player.
@@ -38,6 +38,7 @@ To start Analog In automatically when a record or TV starts playing, turn on **L
 
 - The CAST PRO-1 listens for a signal only while nothing else is playing on it, with either **Audio Output** setting. Turn **Line In Signal Detection** off if you'd rather start Analog In yourself.
 - If a quiet source isn't picked up, or hum starts it, enable the **Line In Signal**, **Line In Level** and **Line In Signal Threshold** entities (disabled by default). Set the threshold about 10 dB above the level shown with nothing playing.
+- **Line In Level** and **Line In Peak** read **NA** unless the CAST PRO-1 is listening or Analog In is streaming.
 
 See [Play a source through Analog In](https://wiki.apolloautomation.com/products/castpro1/additional-info/analog-in/) for more.
 
