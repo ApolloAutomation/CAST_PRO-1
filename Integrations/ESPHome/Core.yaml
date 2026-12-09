@@ -1,9 +1,11 @@
 substitutions:
-  version: "26.11.3.3"
+  version: "26.12.8.1"
   stable_manifest_base: "https://apolloautomation.github.io/CAST_PRO-1"
   beta_manifest_base: "https://github.com/ApolloAutomation/CAST_PRO-1/releases/download/beta-fw"
-  stable_manifest_dir: "firmware"
-  beta_manifest_file: "manifest.json"
+  ota_stable_manifest: "${stable_manifest_base}/firmware/manifest.json"
+  # Must match the asset build-beta.yml uploads
+  ota_beta_manifest: "${beta_manifest_base}/manifest.json"
+  bluetooth_proxy_restore_mode: RESTORE_DEFAULT_OFF
 
 
 packages:
@@ -15,13 +17,16 @@ esphome:
   friendly_name: Apollo CAST_PRO-1
   comment: Apollo CAST_PRO-1
   name_add_mac_suffix: true
-  # The Sendspin source role arrives in 2026.11; never a b1 here, since ESPHome sorts a release below its betas
-  min_version: 2026.11.0
+  # Full duplex on the DAC and Line In port only fits in internal RAM with the smaller I2S DMA buffers that ESPHome
+  # 2027.1 uses with execute_from_psram. Never a b1 here, since ESPHome sorts a release below its betas
+  min_version: 2027.1.0
   includes:
     - <lwip/dns.h>
+    - <esp_wifi.h>
   # List form so package on_boot entries (wizmote.yaml, led_strip.yaml, line_in.yaml) merge
   on_boot:
-    - priority: 800
+    # Below 800 so runTest is restored before it's read
+    - priority: 700
       then:
         - if:
             condition:
@@ -38,9 +43,25 @@ esphome:
               - lambda: |-
                   id(wifi_1).set_enable_on_boot(false);
                   id(espnow_component).set_wifi_channel(1);
+                  // With WiFi off, ESP-NOW starts the WiFi driver for itself (about 38 KB of internal RAM), so
+                  // leave it off until a WizMote is paired
+                  const std::string &mac = id(wizmote_mac_address).state;
+                  if (mac.empty() || mac == "00:00:00:00:00:00")
+                    id(espnow_component).set_enable_on_boot(false);
     # Without a W5500 its task polls a floating bus and panics; after ethernet (250)
     - priority: 200
       then:
+        # Cable link, which comes before an IP
+        - lambda: |-
+            esp_event_handler_register(
+                ETH_EVENT, ESP_EVENT_ANY_ID,
+                [](void *, esp_event_base_t, int32_t event, void *) {
+                  if (event == ETHERNET_EVENT_CONNECTED)
+                    id(ethernet_link) = true;
+                  else if (event == ETHERNET_EVENT_DISCONNECTED || event == ETHERNET_EVENT_STOP)
+                    id(ethernet_link) = false;
+                },
+                nullptr);
         - if:
             condition:
               lambda: "return id(ethernet_1).is_failed();"
@@ -67,8 +88,22 @@ esphome:
             then:
               - wait_until:
                   condition:
-                    ethernet.connected:
-                  timeout: 20s
+                    lambda: "return id(ethernet_1).is_connected() || id(ethernet_link);"
+                  timeout: 10s
+              # A switch port running STP can hold traffic ~30 s
+              - wait_until:
+                  condition:
+                    lambda: "return id(ethernet_1).is_connected() || !id(ethernet_link);"
+                  timeout: 60s
+              # No WiFi saved: wait longer instead of a hotspot reboot
+              - if:
+                  condition:
+                    lambda: "return !id(ethernet_1).is_connected() && id(ethernet_link) && !id(wifi_provisioned);"
+                  then:
+                    - wait_until:
+                        condition:
+                          lambda: "return id(ethernet_1).is_connected() || !id(ethernet_link);"
+                        timeout: 4min
               - if:
                   condition:
                     not:
@@ -107,7 +142,7 @@ update:
   - platform: http_request
     id: update_http_request
     name: Firmware Update
-    source: ${stable_manifest_base}/${stable_manifest_dir}/manifest.json
+    source: ${ota_stable_manifest}
     # Checks go through check_for_update
     update_interval: never
 
@@ -128,7 +163,7 @@ ethernet:
   interrupt_pin: GPIO5
   reset_pin: GPIO21
   on_connect:
-    # Keep WiFi alongside Ethernet unless it has no network
+    # WiFi stays only until Ethernet takes over
     - if:
         condition:
           wifi.enabled:
@@ -150,6 +185,7 @@ ethernet:
                       wifi.connected:
                     then:
                       - lambda: "id(ethernet_expected) = false;"
+                      - script.execute: ethernet_takeover
                     else:
                       - if:
                           condition:
@@ -161,7 +197,11 @@ ethernet:
     - script.execute: check_for_update
     - component.update: network_connection
   on_disconnect:
-    - lambda: "id(ethernet_expected) = false;"
+    - script.stop: ethernet_takeover
+    - script.stop: ethernet_takeover_check
+    - lambda: |-
+        id(ethernet_expected) = false;
+        id(ethernet_takeover_failed) = false;
     - wifi.enable:
     - component.update: network_connection
 
@@ -191,6 +231,8 @@ wifi:
                 - script.execute: wifi_release_radio
   # Workaround: roam scans drop active audio
   post_connect_roaming: false
+  # Keeps today's no-reboot on lost Wi-Fi; 2026.11 drops the AP exemption
+  reboot_timeout: 0s
   ap:
     ssid: "Apollo CAST_PRO-1 Hotspot"
   power_save_mode: none
@@ -215,13 +257,13 @@ esp32:
     version: recommended
     advanced:
       flash_chip: generic
+      # Code and read-only data run from PSRAM. Set here, not as raw sdkconfig options, so ESPHome knows and
+      # uses its smaller I2S DMA buffers
+      execute_from_psram: true
     sdkconfig_options:
       CONFIG_ESP32S3_DATA_CACHE_32KB: "y"
       CONFIG_ESP32S3_DATA_CACHE_LINE_64B: "y"
       CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB: "y"
-
-      CONFIG_SPIRAM_RODATA: "y"
-      CONFIG_SPIRAM_FETCH_INSTRUCTIONS: "y"
 
       # Allocate BT in PSRAM so internal RAM stays free for audio
       CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST: "y"
@@ -251,7 +293,12 @@ api:
   id: api_1
   # Sendspin works without an API client, so don't reboot for lack of one
   reboot_timeout: 0s
+  # Dials Home Assistant back, so a new IP doesn't strand it
+  outgoing_connection:
+    delay: 10s
   encryption:
+  on_client_connected:
+    - lambda: "id(home_assistant_seen) = true;"
 
 globals:
   - id: cycleCounter
@@ -278,8 +325,20 @@ globals:
     type: bool
     restore_value: yes
     initial_value: 'false'
-  # WiFi has connected before; the recovery probe never runs otherwise
+  # WiFi has connected before
   - id: wifi_provisioned
+    type: bool
+    restore_value: yes
+    initial_value: 'false'
+  - id: ethernet_link
+    type: std::atomic<bool>
+  # HA never reached us over Ethernet; keep WiFi too
+  - id: ethernet_takeover_failed
+    type: bool
+    restore_value: yes
+    initial_value: 'false'
+  # Music Assistant-only units skip the reachability check
+  - id: home_assistant_seen
     type: bool
     restore_value: yes
     initial_value: 'false'
@@ -322,12 +381,7 @@ button:
     on_press:
       - logger.log: "Applying firmware update for the selected channel"
       - delay: 3s
-      - script.execute: apply_ota_source
-      - script.wait: apply_ota_source
-      - script.wait: check_for_update
-      # Give async manifest fetch time to land
-      - delay: 5s
-      - lambda: id(update_http_request).perform(true);
+      - script.execute: install_selected_channel
 
 binary_sensor:
   - platform: status
@@ -347,17 +401,18 @@ binary_sensor:
       then:
         - lambda: |-
             id(button_press_timestamp) = millis();
+    # Tap: status check and self-test; 10 s hold: factory reset (3-10 s does nothing on mains power)
     on_release:
       then:
         - if:
             condition:
-              lambda: "return millis() - id(button_press_timestamp) >= 8000;"
+              lambda: "return millis() - id(button_press_timestamp) >= 10000;"
             then:
               - switch.turn_on: factory_reset_switch
             else:
               - if:
                   condition:
-                    lambda: "return millis() - id(button_press_timestamp) >= 1000;"
+                    lambda: "return millis() - id(button_press_timestamp) < 3000;"
                   then:
                     - script.execute: statusCheck
                     # A blocking delay here would stall the main loop, and audio with it
@@ -393,7 +448,7 @@ switch:
     id: bluetooth_proxy_switch
     icon: mdi:bluetooth
     entity_category: "config"
-    restore_mode: RESTORE_DEFAULT_OFF
+    restore_mode: ${bluetooth_proxy_restore_mode}
     optimistic: true
     on_turn_on:
       - esp32_ble_tracker.start_scan:
@@ -498,6 +553,13 @@ number:
     optimistic: true
     restore_value: true
     initial_value: -40
+    # Takes effect now, even mid-announcement
+    on_value:
+      - mixer_speaker.apply_ducking:
+          id: media_mixer_input
+          decibel_reduction: !lambda |-
+            return id(external_media_player).state == media_player::MEDIA_PLAYER_STATE_ANNOUNCING ? (uint8_t) -x : 0;
+          duration: 100ms
 
   # Onboard LED brightness while an announcement plays (0 = LED stays off)
   - platform: template
@@ -551,14 +613,9 @@ select:
                   id: output_router
                   target_speaker: spdif_speaker
             else:
-              # A Line In stream holds the DAC's port; line_in.yaml switches back when it stops
-              - if:
-                  condition:
-                    lambda: "return !id(sendspin_hub)->is_source_streaming();"
-                  then:
-                    - router.speaker.switch_output:
-                        id: output_router
-                        target_speaker: dac_speaker
+              - router.speaker.switch_output:
+                  id: output_router
+                  target_speaker: dac_speaker
 
 audio_dac:
   - platform: pcm5122
@@ -567,12 +624,13 @@ audio_dac:
     address: 0x4D
     bits_per_sample: 32bit
 
-# The DAC and the Line In ADC share this port and can't run together; SPDIF has the other
+# The DAC and the Line In ADC share this port's clocks and run together; SPDIF has the other
 i2s_audio:
   - id: i2s_main
     i2s_lrclk_pin: GPIO7
     i2s_bclk_pin: GPIO14
     i2s_mclk_pin: GPIO17
+    full_duplex: true
   - id: i2s_spdif
 
 speaker:
@@ -582,6 +640,7 @@ speaker:
     sample_rate: 48000
     i2s_dout_pin: GPIO9
     bits_per_sample: 32bit
+    # 256 distorts in full duplex
     mclk_multiple: 512
     dac_type: external
     channel: stereo
@@ -646,6 +705,7 @@ microphone:
     i2s_din_pin: GPIO15
     sample_rate: 48000
     bits_per_sample: 32bit
+    # Must match dac_speaker
     mclk_multiple: 512
     channel: stereo
 
@@ -657,6 +717,8 @@ sendspin:
 media_source:
   - platform: sendspin
     id: sendspin_source
+    # FLAC and PCM arrive in 24-bit; Opus stays 16-bit
+    bits_per_sample: 24
     # Gives Music Assistant a delay slider (starts at 0), e.g. to line up a soundbar on Optical with other rooms
     static_delay_adjustable: true
 
@@ -714,29 +776,34 @@ media_player:
                 id: media_mixer_input
                 decibel_reduction: !lambda "return (uint8_t) -id(announcement_ducking).state;"
                 duration: 0.0s
+            # Timeouts so a stalled announcement can't hold the duck
             - wait_until:
-                media_player.is_announcing: external_media_player
+                condition:
+                  media_player.is_announcing: external_media_player
+                timeout: 5s
             - wait_until:
-                - not:
+                condition:
+                  not:
                     media_player.is_announcing: external_media_player
+                timeout: 10min
             - mixer_speaker.apply_ducking:
                 id: media_mixer_input
                 decibel_reduction: 0
                 duration: 1.0s
             - light.turn_off:
                 id: rgb_light
-            - lambda: id(announcement_triggered) = false;
+            # on_state clears announcement_triggered once announcing ends
 
     on_state:
       # pcm5122 boots muted; unmute (idempotent)
       - audio_dac.mute_off: external_dac
+      # Never leave music ducked without an announcement
       - if:
           condition:
-            and:
-              - lambda: return (!id(announcement_triggered));
-              - not:
-                  media_player.is_announcing: external_media_player
+            not:
+              media_player.is_announcing: external_media_player
           then:
+            - lambda: id(announcement_triggered) = false;
             - mixer_speaker.apply_ducking:
                 id: media_mixer_input
                 decibel_reduction: 0
@@ -747,7 +814,7 @@ media_player:
 
 
 interval:
-  # Retry a released WiFi while on Ethernet
+  # Rejoins WiFi when Home Assistant needs it
   - id: wifi_recovery_interval
     interval: 10min
     then:
@@ -757,7 +824,7 @@ interval:
               - ethernet.connected:
               - not:
                   wifi.enabled:
-              - lambda: "return id(wifi_provisioned);"
+              - lambda: "return id(wifi_provisioned) && id(ethernet_takeover_failed);"
           then:
             - script.execute: wifi_recovery_probe
 
@@ -804,6 +871,69 @@ script:
                      heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= 10240;
       - component.update: update_http_request
 
+  # Moves everything to Ethernet once stable and idle
+  - id: ethernet_takeover
+    mode: restart
+    then:
+      - delay: 30s
+      - wait_until:
+          condition:
+            for:
+              time: 30s
+              condition:
+                lambda: |-
+                  const auto state = id(external_media_player).state;
+                  return state != media_player::MEDIA_PLAYER_STATE_PLAYING &&
+                         state != media_player::MEDIA_PLAYER_STATE_PAUSED &&
+                         state != media_player::MEDIA_PLAYER_STATE_ANNOUNCING &&
+                         !id(sendspin_hub)->is_source_streaming();
+      - if:
+          condition:
+            and:
+              - ethernet.connected:
+              - wifi.enabled:
+              - lambda: "return !id(ethernet_takeover_failed);"
+          then:
+            # Home Assistant dials back in over Ethernet
+            - lambda: |-
+                for (auto &client : api::global_api_server->active_clients()) {
+                  api::DisconnectRequest req;
+                  (void) client->send_message(req);
+                }
+            - delay: 1s
+            - script.execute: wifi_release_radio
+            - if:
+                condition:
+                  lambda: "return id(home_assistant_seen);"
+                then:
+                  - script.execute: ethernet_takeover_check
+
+  # Brings WiFi back if Home Assistant can't reach Ethernet
+  - id: ethernet_takeover_check
+    mode: restart
+    then:
+      - delay: 10s
+      - wait_until:
+          condition:
+            api.connected:
+              state_subscription_only: true
+          timeout: 5min
+      - if:
+          condition:
+            and:
+              - not:
+                  api.connected:
+                    state_subscription_only: true
+              - ethernet.connected:
+              - not:
+                  wifi.enabled:
+          then:
+            - lambda: |-
+                ESP_LOGW("network", "Home Assistant didn't reconnect over Ethernet; keeping WiFi on too");
+                id(ethernet_takeover_failed) = true;
+                id(ethernet_expected) = false;
+            - wifi.enable:
+
   # Restarting WiFi as an announcement starts on low internal RAM can crash the unit, so probe only after a minute
   # with RAM to spare, and if playback starts meanwhile, release the radio once its pipeline is up
   - id: wifi_recovery_probe
@@ -843,7 +973,7 @@ script:
                   - script.execute: wifi_release_radio
 
   - id: wifi_release_radio
-    # Also bounces ESP-NOW so it re-inits standalone for the WizMote
+    # Keeps the radio running for ESP-NOW, so a WizMote still works
     then:
       - lambda: "id(ethernet_expected) = true;"
       - if:
@@ -856,24 +986,83 @@ script:
             - delay: 500ms
             - lambda: "App.safe_reboot();"
           else:
+            # While WiFi still runs the driver, so ESP-NOW never has to start one itself
+            - script.execute: wizmote_radio_start
             - wifi.disable:
             - lambda: |-
                 if (id(captive_portal_1).is_active()) {
                   id(captive_portal_1).end();
                 }
-                id(espnow_component).disable();
-                id(espnow_component).enable();
+                // wifi.disable stopped the driver under ESP-NOW, so start it again. Restarting ESP-NOW instead
+                // initialises the driver a second time, which reboots the unit on ESP-IDF 6
+                if (!id(espnow_component).is_disabled()) {
+                  esp_wifi_set_mode(WIFI_MODE_STA);
+                  if (esp_wifi_start() != ESP_OK)
+                    ESP_LOGW("network", "The WizMote radio didn't restart; the remote won't work until a reboot");
+                }
 
   - id: apply_ota_source
     then:
       - lambda: |-
           const bool beta = id(firmware_channel).current_option() == "Beta";
-          const char *url = beta
-            ? "${beta_manifest_base}/${beta_manifest_file}"
-            : "${stable_manifest_base}/${stable_manifest_dir}/manifest.json";
+          const char *url = beta ? "${ota_beta_manifest}" : "${ota_stable_manifest}";
           ESP_LOGI("firmware", "OTA manifest set to: %s", url);
           id(update_http_request).set_source_url(url);
       - script.execute: check_for_update
+
+  # The update component drops a check requested while another one is running,
+  # so keep asking until install_selected_channel has what it needs.
+  # Retries go through apply_ota_source, so check_for_update's RAM guard still applies.
+  - id: request_channel_manifest
+    mode: restart
+    then:
+      - repeat:
+          count: 4
+          then:
+            - script.execute: apply_ota_source
+            - script.wait: apply_ota_source
+            - delay: 5s
+
+  # Forced install, but only of a manifest fetched after this press from the
+  # selected channel. mode single: a second press while this runs is ignored.
+  - id: install_selected_channel
+    mode: single
+    then:
+      # Mark the cached firmware URL as old. Only a successful check replaces it.
+      - lambda: |-
+          std::string &fw = const_cast<std::string &>(id(update_http_request).update_info.firmware_url);
+          if (fw.rfind('!', 0) != 0) fw.insert(0, "!");
+      - script.execute: request_channel_manifest
+      # Wait for a check without error whose firmware sits in the directory of
+      # the selected channel's manifest (relative Pages paths are merged with
+      # it, beta paths are release-asset URLs in the same directory).
+      - wait_until:
+          timeout: 20s
+          condition:
+            lambda: |-
+              const char *src = id(update_http_request).get_source_url();
+              const size_t dir = strrchr(src, '/') - src + 1;
+              return !id(update_http_request).status_has_error() &&
+                     strncmp(id(update_http_request).update_info.firmware_url.c_str(), src, dir) == 0;
+      - script.stop: request_channel_manifest
+      - lambda: |-
+          std::string &fw = const_cast<std::string &>(id(update_http_request).update_info.firmware_url);
+          const char *src = id(update_http_request).get_source_url();
+          const size_t dir = strrchr(src, '/') - src + 1;
+          const bool err = id(update_http_request).status_has_error();
+          const char *why = nullptr;
+          if (fw.rfind('!', 0) == 0) {
+            why = err ? "the manifest check failed" : "no manifest arrived within 20s";
+            fw.erase(0, 1);  // put the old URL back for the update entity
+          } else if (err || strncmp(fw.c_str(), src, dir) != 0) {
+            why = "the manifest that arrived is not from the selected channel";
+          }
+          if (why != nullptr) {
+            ESP_LOGW("firmware", "Firmware Update: %s (%s); not installing", why, src);
+            return;
+          }
+          ESP_LOGI("firmware", "Installing %s", fw.c_str());
+          id(update_http_request).perform(true);
   - id: statusCheck
     then:
       - if:
@@ -913,6 +1102,8 @@ script:
       - light.turn_off: rgb_light
   
   - id: testScript
+    # A second press reruns it, clearing runTest
+    mode: restart
     then:
       if: 
         condition:

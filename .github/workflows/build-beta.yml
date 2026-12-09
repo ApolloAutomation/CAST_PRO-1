@@ -27,4 +27,6 @@ jobs:
     with:
       # Key "" publishes manifest.json, the file devices fetch (ota_beta_manifest)
       variants: '[{"key": "", "yaml": "Integrations/ESPHome/CAST_PRO-1.yaml", "name": "firmware"}]'
-      esphome-version: beta
+      # The firmware needs ESPHome 2027.1 (min_version), which is only on dev
+      # until 2027.1.0 ships (min_version rejects its betas). Set back to beta then.
+      esphome-version: dev

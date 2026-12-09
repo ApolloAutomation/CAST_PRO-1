@@ -29,10 +29,15 @@ Set **Audio Output** on the device page to match what's plugged into the **Analo
 Plug a line-level source into the **Analog In** jack (also called Line In), the left of the two 3.5mm jacks. A turntable needs a phono preamp unless it has one built in.
 
 1. In Music Assistant, select **Browse**, then **Sendspin Source** followed by your CAST PRO-1's name (Apollo CAST_PRO-1 xxxxxx, unless you renamed it).
-2. Pick the player to hear it on. The CAST PRO-1 itself can play it when **Audio Output** is set to **Optical**. With analog speakers, pick another player.
+2. Pick the player to hear it on. That can be the CAST PRO-1 itself or any other player.
 
 - **Line In Streaming** sets the quality: **Compressed** (the default, best for WiFi) or **Lossless** (for Ethernet or strong WiFi). Changing it restarts the device.
-- Analog In and the analog output can't run at the same time. While Analog In streams, this CAST PRO-1 plays only through its optical output.
+- If loud parts crackle, the source is too strong for Analog In, and **Line In Clipping** (under Diagnostic) turns on. Turn the source down, or add an inline attenuator of about -10 dB.
+
+To start Analog In automatically when a record or TV starts playing, turn on **Line In Signal Detection** on the device page. Music Assistant then plays it on this CAST PRO-1 and stops it a minute or so after the sound ends. To play it on another player, go to **Settings → Players** in Music Assistant, open the CAST PRO-1, and change **Automatically play line-in on**.
+
+- The CAST PRO-1 listens for a signal only while nothing else is playing on it, with either **Audio Output** setting. Turn **Line In Signal Detection** off if you'd rather start Analog In yourself.
+- If a quiet source isn't picked up, or hum starts it, enable the **Line In Signal**, **Line In Level** and **Line In Signal Threshold** entities (disabled by default). Set the threshold about 10 dB above the level shown with nothing playing.
 
 See [Play a source through Analog In](https://wiki.apolloautomation.com/products/castpro1/additional-info/analog-in/) for more.
 
@@ -44,7 +49,7 @@ Group the CAST PRO-1 with other CAST players in Music Assistant to play the same
 
 One firmware covers both WiFi and Ethernet, so there is no need to pick a variant or reflash to switch:
 
-- **Ethernet plugged in:** traffic moves to Ethernet. If the device is also joined to your WiFi, that connection stays up alongside, so Home Assistant never loses the device when you plug or unplug the cable. If WiFi has no network to join, it turns off entirely, and the setup hotspot is never active while Ethernet is connected.
+- **Ethernet plugged in:** Ethernet takes priority. Once the cable has worked for 30 seconds and nothing is playing, WiFi turns off and Home Assistant (2026.10 or newer) and Music Assistant reconnect over Ethernet. If Home Assistant can't reach the device over Ethernet within 5 minutes (for example, a separate VLAN), WiFi turns back on and both stay connected. Unplug and replug the cable to try Ethernet-only again. To change WiFi networks, unplug the cable first.
 - **No Ethernet:** WiFi works as usual. The device rejoins its saved network, or opens the "Apollo CAST_PRO-1 Hotspot" for setup if none is configured (Improv via Bluetooth or USB works too).
 
 When you join the hotspot, your phone should open the WiFi setup page on its own. If it doesn't, go to [http://192.168.4.1/setup](http://192.168.4.1/setup). The bare http://192.168.4.1 address opens the device's web page instead.
@@ -55,7 +60,7 @@ Use the **Network Connection** sensor (under Diagnostic on the device page) to s
 
 The boot button is the second recessed button from the left, next to reset. Press it with a pin:
 
-- **Hold about 3 seconds** for a status check. The onboard LEDs show **blue** when connected to Home Assistant, **green** when on your network without Home Assistant, or **yellow** with no network. They then flash green once more to show the component check passed.
+- **Tap** for a status check. The onboard LEDs show **blue** when connected to Home Assistant, **green** when on your network without Home Assistant, or **yellow** with no network. They then flash green once more to show the component check passed.
 - **Hold 10 seconds** to factory reset. Unplug the Ethernet cable first, since the setup hotspot only appears without it.
 
 See [Status check and factory reset](https://wiki.apolloautomation.com/products/castpro1/troubleshooting/castpro1-boot-button/) for more.
@@ -67,6 +72,8 @@ Install updates from the **Firmware Update** entity on the device page. **Firmwa
 ## WizMote
 
 The CAST PRO-1 gives you full Home Assistant control over a paired Wiz WizMote. Turn on **WizMote Auto-Discovery** and press a button on the remote to pair it. Each of the nine buttons (On, Off, Night, Brightness Up/Down, and 1–4) can be set to Nothing, Play, Pause, Play / Pause, Next/Previous Track, Volume Up/Down, Toggle Light (the onboard LEDs), or Send HA Event. The defaults give you media controls out of the box.
+
+With Ethernet plugged in, after a restart the radio the remote uses stays off until a remote is paired or **WizMote Auto-Discovery** is turned on. If the switch turns itself back off, stop playback and try again.
 
 Set any button to **Send HA Event** to trigger a custom Home Assistant action, like playing a Music Assistant playlist, toggling a room's lights, or running a scene or script. See [WizMote control](https://wiki.apolloautomation.com/products/castpro1/examples/wizmote-blueprint/) for the blueprint.
 
