@@ -13,8 +13,14 @@ esphome:
     - priority: 600
       then:
         - lambda: |-
-            id(led_strip_output)->set_num_leds(
-                (uint16_t) clamp<float>(id(led_strip_count).state, 1.0f, ${led_strip_num_leds}));
+            // ESPHome 2027.1 fixes the LED count and color order at compile time and
+            // drops their setters (esphome#23912); reach the protected fields instead
+            struct StripFields : light::BufferedAddressableLight {
+              static constexpr auto num_leds() { return &StripFields::num_leds_; }
+              static constexpr auto accessor() { return &StripFields::internal_accessor_; }
+            };
+            id(led_strip_output)->*StripFields::num_leds() =
+                (uint16_t) clamp<float>(id(led_strip_count).state, 1.0f, ${led_strip_num_leds});
         - script.execute: led_strip_blank_all
         - script.execute:
             id: led_strip_apply_color_order
@@ -526,13 +532,19 @@ script:
       count: int
     then:
       - lambda: |-
+          // ESPHome 2027.1 fixes the LED count and color order at compile time and
+          // drops their setters (esphome#23912); reach the protected fields instead
+          struct StripFields : light::BufferedAddressableLight {
+            static constexpr auto num_leds() { return &StripFields::num_leds_; }
+            static constexpr auto accessor() { return &StripFields::internal_accessor_; }
+          };
           auto *out = id(led_strip_output);
           // Blank every pixel the buffers cover, so LEDs past a lowered count go dark
-          out->set_num_leds(${led_strip_num_leds});
+          out->*StripFields::num_leds() = ${led_strip_num_leds};
           for (int32_t i = 0; i < out->size(); i++) (*out)[i] = Color::BLACK;
           out->write_state(id(led_strip));
           // Never past the buffers, even if a count was saved under a larger maximum
-          out->set_num_leds((uint16_t) clamp<int>(count, 1, ${led_strip_num_leds}));
+          out->*StripFields::num_leds() = (uint16_t) clamp<int>(count, 1, ${led_strip_num_leds});
           out->clear_effect_data();
           // Repaint the current color at the new length (effects repaint themselves)
           out->update_state(id(led_strip));
@@ -554,9 +566,15 @@ script:
       - lambda: |-
           // Each letter's position is that color's byte offset on the wire;
           // all options are 3-byte, so the allocated buffers still fit
-          id(led_strip_output)->set_channel_colors(light::ChannelColors{
+          // ESPHome 2027.1 fixes the LED count and color order at compile time and
+          // drops their setters (esphome#23912); reach the protected fields instead
+          struct StripFields : light::BufferedAddressableLight {
+            static constexpr auto num_leds() { return &StripFields::num_leds_; }
+            static constexpr auto accessor() { return &StripFields::internal_accessor_; }
+          };
+          (id(led_strip_output)->*StripFields::accessor()).channel_colors = light::ChannelColors{
               (uint8_t) order.find('R'), (uint8_t) order.find('G'), (uint8_t) order.find('B'),
-              light::ChannelColors::NO_WHITE});
+              light::ChannelColors::NO_WHITE};
           id(led_strip_output)->update_state(id(led_strip));
 
   - id: led_strip_apply_chipset
@@ -597,12 +615,18 @@ script:
           // Clear every pixel the buffers cover, so LEDs past the LED Strip Count
           // (never written otherwise) can't keep colors latched from IO1 noise
           // during a reboot or an earlier, longer count
+          // ESPHome 2027.1 fixes the LED count and color order at compile time and
+          // drops their setters (esphome#23912); reach the protected fields instead
+          struct StripFields : light::BufferedAddressableLight {
+            static constexpr auto num_leds() { return &StripFields::num_leds_; }
+            static constexpr auto accessor() { return &StripFields::internal_accessor_; }
+          };
           auto *out = id(led_strip_output);
           const uint16_t count = out->size();
-          out->set_num_leds(${led_strip_num_leds});
+          out->*StripFields::num_leds() = ${led_strip_num_leds};
           for (int32_t i = 0; i < out->size(); i++) (*out)[i] = Color::BLACK;
           out->write_state(id(led_strip));
-          out->set_num_leds(count);
+          out->*StripFields::num_leds() = count;
 
   - id: led_strip_music_start
     then:
