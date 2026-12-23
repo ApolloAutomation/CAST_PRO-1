@@ -103,7 +103,9 @@ interval:
           id(audio_health_alloc_failures) = id(audio_health_time_missed) = id(audio_health_link_drops) = 0;
           id(audio_health_ethernet_errors) = id(audio_health_slow_loops) = 0;
           // Quiet unless the audio itself suffered
-          if (sync_lost + output_resyncs + buffer_overruns + capture_overruns + decode_errors + alloc_failures == 0) {
+          // One small slip is normal at start
+          const bool sync_trouble = sync_lost >= 3 || sync_max_ms >= 100;
+          if (!sync_trouble && output_resyncs + buffer_overruns + capture_overruns + decode_errors + alloc_failures == 0) {
             // Network trouble can precede the symptom
             earlier_time_missed = time_missed;
             earlier_link_drops = link_drops;
