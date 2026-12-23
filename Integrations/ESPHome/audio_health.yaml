@@ -1,0 +1,150 @@
+# Audio trouble summary for the log; included by Core.yaml
+
+globals:
+  - id: audio_health_sync_lost
+    type: uint32_t
+  - id: audio_health_sync_max_ms
+    type: uint32_t
+  - id: audio_health_output_resyncs
+    type: uint32_t
+  - id: audio_health_buffer_overruns
+    type: uint32_t
+  - id: audio_health_capture_overruns
+    type: uint32_t
+  - id: audio_health_decode_errors
+    type: uint32_t
+  - id: audio_health_alloc_failures
+    type: uint32_t
+  - id: audio_health_time_missed
+    type: uint32_t
+  - id: audio_health_link_drops
+    type: uint32_t
+  - id: audio_health_ethernet_errors
+    type: uint32_t
+  - id: audio_health_slow_loops
+    type: uint32_t
+
+logger:
+  on_message:
+    - level: WARN
+      then:
+        # Counts only; logging here is dropped
+        - lambda: |-
+            if (strncmp(tag, "sendspin.", 9) == 0) {
+              const char *name = tag + 9;
+              if (strcmp(name, "sync_task") == 0) {
+                const char *lost = strstr(message, "Lost sync (");
+                if (lost != nullptr) {
+                  const uint32_t ms = (uint32_t) (llabs(strtoll(lost + 11, nullptr, 10)) / 1000);
+                  id(audio_health_sync_lost)++;
+                  if (ms > id(audio_health_sync_max_ms))
+                    id(audio_health_sync_max_ms) = ms;
+                } else if (strstr(message, "Failed to decode audio chunk") != nullptr ||
+                           strstr(message, "Audio chunk decodes") != nullptr) {
+                  id(audio_health_decode_errors)++;
+                } else if (strstr(message, "decode buffer") != nullptr) {
+                  id(audio_health_alloc_failures)++;
+                }
+              } else if (strcmp(name, "time_burst") == 0) {
+                if (strstr(message, "got no reply") != nullptr)
+                  id(audio_health_time_missed)++;
+              } else if (strcmp(name, "inbound") == 0) {
+                if (strstr(message, "dropping") != nullptr)
+                  id(audio_health_buffer_overruns)++;
+              } else if (strcmp(name, "source_task") == 0) {
+                if (strstr(message, "Capture buffer full") != nullptr)
+                  id(audio_health_capture_overruns)++;
+              } else if (strcmp(name, "decoder") == 0) {
+                if (strstr(message, "Failed to allocate") != nullptr)
+                  id(audio_health_alloc_failures)++;
+              } else if (strcmp(name, "conn_mgr") == 0) {
+                if (strstr(message, ", dropping") != nullptr)
+                  id(audio_health_link_drops)++;
+              } else if (strcmp(name, "client_connection") == 0) {
+                if (strstr(message, "Failed to send") != nullptr)
+                  id(audio_health_link_drops)++;
+              } else if (strcmp(name, "connection") == 0 || strcmp(name, "server_connection") == 0) {
+                if (strstr(message, "closing") != nullptr)
+                  id(audio_health_link_drops)++;
+              }
+            } else if (strncmp(tag, "i2s_audio.sp", 12) == 0) {
+              if (strstr(message, "lockstep") != nullptr)
+                id(audio_health_output_resyncs)++;
+            } else if (strcmp(tag, "wifi_esp32") == 0) {
+              // Ethernet carries the audio when up
+              if (strstr(message, "Disconnected") != nullptr && !id(ethernet_1).is_connected())
+                id(audio_health_link_drops)++;
+            } else if (strcmp(tag, "ethernet") == 0) {
+              if (strstr(message, "Connection lost") != nullptr)
+                id(audio_health_link_drops)++;
+            } else if (strncmp(tag, "w5500", 5) == 0) {
+              id(audio_health_ethernet_errors)++;
+            } else if (strcmp(tag, "component") == 0) {
+              if (strstr(message, "took a long time") != nullptr)
+                id(audio_health_slow_loops)++;
+            }
+
+interval:
+  - interval: 10s
+    then:
+      - lambda: |-
+          static uint32_t earlier_time_missed = 0, earlier_link_drops = 0, earlier_ethernet_errors = 0;
+          static uint32_t earlier_slow_loops = 0;
+          const uint32_t sync_lost = id(audio_health_sync_lost), sync_max_ms = id(audio_health_sync_max_ms);
+          const uint32_t output_resyncs = id(audio_health_output_resyncs);
+          const uint32_t buffer_overruns = id(audio_health_buffer_overruns);
+          const uint32_t capture_overruns = id(audio_health_capture_overruns);
+          const uint32_t decode_errors = id(audio_health_decode_errors);
+          const uint32_t alloc_failures = id(audio_health_alloc_failures);
+          const uint32_t time_missed = id(audio_health_time_missed), link_drops = id(audio_health_link_drops);
+          const uint32_t ethernet_errors = id(audio_health_ethernet_errors), slow_loops = id(audio_health_slow_loops);
+          id(audio_health_sync_lost) = id(audio_health_sync_max_ms) = id(audio_health_output_resyncs) = 0;
+          id(audio_health_buffer_overruns) = id(audio_health_capture_overruns) = id(audio_health_decode_errors) = 0;
+          id(audio_health_alloc_failures) = id(audio_health_time_missed) = id(audio_health_link_drops) = 0;
+          id(audio_health_ethernet_errors) = id(audio_health_slow_loops) = 0;
+          // Quiet unless the audio itself suffered
+          if (sync_lost + output_resyncs + buffer_overruns + capture_overruns + decode_errors + alloc_failures == 0) {
+            // Network trouble can precede the symptom
+            earlier_time_missed = time_missed;
+            earlier_link_drops = link_drops;
+            earlier_ethernet_errors = ethernet_errors;
+            earlier_slow_loops = slow_loops;
+            return;
+          }
+          const uint32_t all_time_missed = time_missed + earlier_time_missed;
+          const uint32_t all_link_drops = link_drops + earlier_link_drops;
+          const uint32_t all_ethernet_errors = ethernet_errors + earlier_ethernet_errors;
+          const uint32_t all_slow_loops = slow_loops + earlier_slow_loops;
+          earlier_time_missed = earlier_link_drops = earlier_ethernet_errors = earlier_slow_loops = 0;
+
+          const bool ethernet = id(ethernet_1).is_connected();
+          const bool wifi = !id(wifi_1).is_disabled() && id(wifi_1).is_connected();
+          const int rssi = wifi ? id(wifi_1).wifi_rssi() : wifi::WIFI_RSSI_DISCONNECTED;
+          const bool rssi_known = rssi != wifi::WIFI_RSSI_DISCONNECTED;
+          char link[32];
+          if (wifi && rssi_known) {
+            snprintf(link, sizeof(link), "%sWiFi %d dBm", ethernet ? "Ethernet + " : "", rssi);
+          } else {
+            strlcpy(link, ethernet ? "Ethernet" : wifi ? "WiFi" : "offline", sizeof(link));
+          }
+          const uint32_t free_ram = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+          const char *likely = "unknown";
+          if (wifi && !ethernet && rssi_known && rssi <= -75) {
+            likely = "weak WiFi";
+          } else if (all_link_drops + all_time_missed + all_ethernet_errors > 0 || !(ethernet || wifi)) {
+            likely = "network";
+          } else if (alloc_failures > 0 || free_ram < 20480) {
+            likely = "low RAM";
+          } else if (all_slow_loops > 0) {
+            likely = "busy device";
+          }
+          ESP_LOGW("audio_health",
+                   "Last 10 s: %u sync losses (max %u ms), %u output resyncs, %u buffer overruns, %u capture overruns, "
+                   "%u decode errors, %u failed allocations | %s, %u time replies missed, %u connection drops, "
+                   "%u Ethernet errors | %u slow loops, RAM %u free | %s%s | likely cause: %s",
+                   (unsigned) sync_lost, (unsigned) sync_max_ms, (unsigned) output_resyncs, (unsigned) buffer_overruns,
+                   (unsigned) capture_overruns, (unsigned) decode_errors, (unsigned) alloc_failures, link,
+                   (unsigned) all_time_missed, (unsigned) all_link_drops, (unsigned) all_ethernet_errors,
+                   (unsigned) all_slow_loops, (unsigned) free_ram,
+                   id(audio_output).current_option() == "Analog" ? "Analog" : "Optical",
+                   id(sendspin_hub)->is_source_streaming() ? ", Line In source" : "", likely);
