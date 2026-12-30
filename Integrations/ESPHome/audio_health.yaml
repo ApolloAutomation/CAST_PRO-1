@@ -104,7 +104,7 @@ interval:
           id(audio_health_ethernet_errors) = id(audio_health_slow_loops) = 0;
           // Quiet unless the audio itself suffered
           // One small slip is normal at start
-          const bool sync_trouble = sync_lost >= 3 || sync_max_ms >= 100;
+          const bool sync_trouble = sync_lost >= 2 || sync_max_ms >= 100;
           if (!sync_trouble && output_resyncs + buffer_overruns + capture_overruns + decode_errors + alloc_failures == 0) {
             // Network trouble can precede the symptom
             earlier_time_missed = time_missed;
@@ -142,8 +142,8 @@ interval:
           }
           ESP_LOGW("audio_health",
                    "Last 10 s: %u sync losses (max %u ms), %u output resyncs, %u buffer overruns, %u capture overruns, "
-                   "%u decode errors, %u failed allocations | %s, %u time replies missed, %u connection drops, "
-                   "%u Ethernet errors | %u slow loops, RAM %u free | %s%s | likely cause: %s",
+                   "%u decode errors, %u failed allocations | %s | last 20 s: %u time replies missed, %u connection drops, "
+                   "%u Ethernet errors, %u slow loops | RAM %u free | %s%s | likely cause: %s",
                    (unsigned) sync_lost, (unsigned) sync_max_ms, (unsigned) output_resyncs, (unsigned) buffer_overruns,
                    (unsigned) capture_overruns, (unsigned) decode_errors, (unsigned) alloc_failures, link,
                    (unsigned) all_time_missed, (unsigned) all_link_drops, (unsigned) all_ethernet_errors,
