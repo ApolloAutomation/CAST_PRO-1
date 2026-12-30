@@ -1,5 +1,5 @@
 substitutions:
-  version: "26.12.8.1"
+  version: "26.12.30.1"
   stable_manifest_base: "https://apolloautomation.github.io/CAST_PRO-1"
   beta_manifest_base: "https://github.com/ApolloAutomation/CAST_PRO-1/releases/download/beta-fw"
   ota_stable_manifest: "${stable_manifest_base}/firmware/manifest.json"
@@ -851,6 +851,44 @@ interval:
             if ((state == media_source::MediaSourceState::IDLE && source->is_idle()) ||
                 (state == media_source::MediaSourceState::ERROR && source == id(http_announcement_source)))
               source->handle_command(media_source::MediaSourceCommand::STOP);
+          }
+
+  # Bluetooth scanning takes radio time from WiFi audio
+  - interval: 1s
+    then:
+      - lambda: |-
+          static bool wifi_audio = false;
+          static bool paused = false;
+          static uint8_t idle_seconds = 5;
+          const auto state = id(external_media_player).state;
+          const bool audio = state == media_player::MEDIA_PLAYER_STATE_PLAYING ||
+                             state == media_player::MEDIA_PLAYER_STATE_ANNOUNCING ||
+                             id(sendspin_hub)->is_source_streaming();
+          // WiFi is off once Ethernet takes over
+          const bool wifi_up = !id(wifi_1).is_disabled() && id(wifi_1).is_connected();
+          if (audio && wifi_up) {
+            idle_seconds = 0;
+            wifi_audio = true;
+          } else if (idle_seconds < 5) {
+            idle_seconds++;
+          } else {
+            wifi_audio = false;
+          }
+          if (wifi_audio && id(bluetooth_proxy_switch).state) {
+            // Home Assistant can restart the scan
+            if (id(ble_tracker).scan_running()) {
+              id(ble_tracker).stop_scan();
+              if (!paused)
+                ESP_LOGI("bluetooth", "Scan paused while audio plays over WiFi");
+              paused = true;
+            }
+          } else if (paused) {
+            paused = false;
+            if (id(bluetooth_proxy_switch).state) {
+              id(ble_tracker).set_scan_continuous(true);
+              id(ble_tracker).start_scan_if_idle();
+              ESP_LOGI("bluetooth", "Scan resumed");
+            }
           }
 
   - interval: 6h

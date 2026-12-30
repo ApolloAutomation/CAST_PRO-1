@@ -54,7 +54,7 @@ One firmware covers both WiFi and Ethernet, so there is no need to pick a varian
 
 When you join the hotspot, your phone should open the WiFi setup page on its own. If it doesn't, go to [http://192.168.4.1/setup](http://192.168.4.1/setup). The bare http://192.168.4.1 address opens the device's web page instead.
 
-Use the **Network Connection** sensor (under Diagnostic on the device page) to see which connection is active at a glance. The **Bluetooth Proxy** switch is off by default. Turn it on to use the CAST PRO-1 as a Bluetooth proxy for Home Assistant.
+Use the **Network Connection** sensor (under Diagnostic on the device page) to see which connection is active at a glance. The **Bluetooth Proxy** switch is off by default. Turn it on to use the CAST PRO-1 as a Bluetooth proxy for Home Assistant. Bluetooth and WiFi share one radio, so while WiFi is connected the proxy stops scanning during playback and starts again a few seconds after it stops. During long playback, Bluetooth devices that only this CAST PRO-1 can hear may show as unavailable in Home Assistant. On Ethernet alone it scans all the time.
 
 ## Status Check and Factory Reset
 
