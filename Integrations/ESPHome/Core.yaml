@@ -1,5 +1,5 @@
 substitutions:
-  version: "26.12.8.1"
+  version: "26.12.31.1"
   stable_manifest_base: "https://apolloautomation.github.io/CAST_PRO-1"
   beta_manifest_base: "https://github.com/ApolloAutomation/CAST_PRO-1/releases/download/beta-fw"
   ota_stable_manifest: "${stable_manifest_base}/firmware/manifest.json"
@@ -260,6 +260,12 @@ esp32:
       # Code and read-only data run from PSRAM. Set here, not as raw sdkconfig options, so ESPHome knows and
       # uses its smaller I2S DMA buffers
       execute_from_psram: true
+    components:
+      # W5500 receive stall fix, espressif/esp-eth-drivers#203
+      - name: espressif/w5500
+        source: https://github.com/esphome-libs/esp-eth-drivers.git
+        ref: 96665fb97bd9141d2555fb0e276fdd76b1e6204b
+        path: w5500
     sdkconfig_options:
       CONFIG_ESP32S3_DATA_CACHE_32KB: "y"
       CONFIG_ESP32S3_DATA_CACHE_LINE_64B: "y"
